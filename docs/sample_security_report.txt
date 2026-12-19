@@ -1,0 +1,42 @@
+=======================================================
+             MINI SOC SECURITY REPORT
+=======================================================
+
+Total valid login events: 18
+
+--- REPEATED FAILED LOGIN ANALYSIS ---
+
+IP Address: 203.0.113.25
+Total failed attempts: 3
+Maximum attempts in 60 seconds: 3
+Severity: MEDIUM
+
+IP Address: 198.51.100.20
+Total failed attempts: 3
+Maximum attempts in 60 seconds: 3
+Severity: MEDIUM
+
+IP Address: 192.0.2.50
+Total failed attempts: 5
+Maximum attempts in 60 seconds: 5
+Severity: HIGH
+
+IP Address: 192.0.2.100
+Total failed attempts: 3
+Maximum attempts in 60 seconds: 2
+Severity: MEDIUM
+
+--- SUCCESS AFTER FAILED LOGIN ANALYSIS ---
+
+ALERT: Suspicious successful login detected!
+IP Address: 192.0.2.100
+Targeted User: admin
+Previous failed attempts: 3
+Successful login: 2026-12-19 11:03:00
+
+--- LOG VALIDATION ---
+No malformed log records found.
+
+=======================================================
+Investigation completed.
+=======================================================

@@ -1,22 +1,31 @@
-	
 # Python cache files
 __pycache__/
 *.py[cod]
+
+# Virtual environment
+.venv/
+
+# Testing cache
+.pytest_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Local databases
+data/*.db
+*.sqlite
+*.sqlite3
 
 # Local backup scripts
 log_analyser_before_final.py
 log_analyser_day18_backup.py
 
-# Original working dataset
+# Local datasets and temporary files
 login_logs.txt
-
-# Old generated report
-security_report.txt
-
-# Generated report (keep sample report separately)
-reports/security_report.txt
-# Temporary testing files
 test_logs.txt
 
 # Generated reports
+security_report.txt
 reports/

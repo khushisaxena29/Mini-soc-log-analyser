@@ -1,15 +1,15 @@
+
 import sqlite3
 import hashlib
 import json
 from pathlib import Path
 
 
-# Database location
 DATABASE_PATH = Path("data/soc_alerts.db")
 
 
 def initialize_database(db_path=DATABASE_PATH):
-    """Create the database and prepare the alerts table."""
+    """Create or safely migrate the alerts database."""
 
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -18,33 +18,113 @@ def initialize_database(db_path=DATABASE_PATH):
 
     try:
         cursor = connection.cursor()
+        cursor.execute("BEGIN")
 
         cursor.execute("""
-            CREATE TABLE IF NOT EXISTS alerts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                alert_type TEXT NOT NULL,
-                severity TEXT NOT NULL,
-                source_ip TEXT NOT NULL,
-                username TEXT,
-                event_time TEXT NOT NULL,
-                description TEXT NOT NULL,
-                details_json TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                fingerprint TEXT
-            )
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'alerts'
         """)
 
-        # Check whether an existing database needs migration
-        cursor.execute("PRAGMA table_info(alerts)")
-        columns = [column[1] for column in cursor.fetchall()]
+        table_exists = cursor.fetchone() is not None
 
-        if "fingerprint" not in columns:
+        if not table_exists:
             cursor.execute("""
-                ALTER TABLE alerts
-                ADD COLUMN fingerprint TEXT
+                CREATE TABLE alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alert_type TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    source_ip TEXT,
+                    username TEXT,
+                    event_time TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    details_json TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    fingerprint TEXT,
+                    source_event_id TEXT
+                )
             """)
 
-        # Prevent duplicate fingerprints
+        else:
+            cursor.execute("PRAGMA table_info(alerts)")
+            schema = {
+                row[1]: row for row in cursor.fetchall()
+            }
+
+            source_ip_not_null = (
+                "source_ip" in schema and schema["source_ip"][3] == 1
+            )
+
+            if source_ip_not_null or "source_ip" not in schema:
+                # Rebuild the old table to make source_ip nullable.
+                cursor.execute("""
+                    CREATE TABLE alerts_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        alert_type TEXT NOT NULL,
+                        severity TEXT NOT NULL,
+                        source_ip TEXT,
+                        username TEXT,
+                        event_time TEXT NOT NULL,
+                        description TEXT NOT NULL,
+                        details_json TEXT,
+                        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                        fingerprint TEXT,
+                        source_event_id TEXT
+                    )
+                """)
+
+                new_columns = [
+                    "id",
+                    "alert_type",
+                    "severity",
+                    "source_ip",
+                    "username",
+                    "event_time",
+                    "description",
+                    "details_json",
+                    "created_at",
+                    "fingerprint",
+                    "source_event_id"
+                ]
+
+                select_columns = []
+
+                for column in new_columns:
+                    if column in schema:
+                        select_columns.append(column)
+                    elif column == "created_at":
+                        select_columns.append("CURRENT_TIMESTAMP")
+                    else:
+                        select_columns.append("NULL")
+
+                cursor.execute(f"""
+                    INSERT INTO alerts_new (
+                        {", ".join(new_columns)}
+                    )
+                    SELECT
+                        {", ".join(select_columns)}
+                    FROM alerts
+                """)
+
+                cursor.execute("DROP TABLE alerts")
+                cursor.execute("""
+                    ALTER TABLE alerts_new RENAME TO alerts
+                """)
+
+            else:
+                if "fingerprint" not in schema:
+                    cursor.execute("""
+                        ALTER TABLE alerts
+                        ADD COLUMN fingerprint TEXT
+                    """)
+
+                if "source_event_id" not in schema:
+                    cursor.execute("""
+                        ALTER TABLE alerts
+                        ADD COLUMN source_event_id TEXT
+                    """)
+
+        # Prevent duplicate fingerprints.
         cursor.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS
             idx_alert_fingerprint
@@ -52,10 +132,24 @@ def initialize_database(db_path=DATABASE_PATH):
             WHERE fingerprint IS NOT NULL
         """)
 
+        # Prevent duplicate Wazuh events.
+        cursor.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_alert_source_event_id
+            ON alerts(source_event_id)
+            WHERE source_event_id IS NOT NULL
+        """)
+
         connection.commit()
+
+    except Exception:
+        connection.rollback()
+        raise
 
     finally:
         connection.close()
+
+
 def save_alert(
     alert_type,
     severity,
@@ -64,14 +158,14 @@ def save_alert(
     description,
     username=None,
     details_json=None,
-    db_path=DATABASE_PATH
+    db_path=DATABASE_PATH,
+    source_event_id=None
 ):
-    """Save an alert while preventing duplicate records."""
+    """Save an alert with fingerprint and Wazuh event deduplication."""
 
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Generate a unique fingerprint for this alert
     fingerprint_data = {
         "alert_type": alert_type,
         "source_ip": source_ip,
@@ -79,6 +173,11 @@ def save_alert(
         "event_time": event_time,
         "details_json": details_json
     }
+
+    # Include the Wazuh event ID when available.
+    # Existing V2 fingerprint behaviour remains unchanged otherwise.
+    if source_event_id is not None:
+        fingerprint_data["source_event_id"] = source_event_id
 
     fingerprint_string = json.dumps(
         fingerprint_data,
@@ -103,9 +202,10 @@ def save_alert(
                 event_time,
                 description,
                 details_json,
-                fingerprint
+                fingerprint,
+                source_event_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             alert_type,
             severity,
@@ -114,7 +214,8 @@ def save_alert(
             event_time,
             description,
             details_json,
-            fingerprint
+            fingerprint,
+            source_event_id
         ))
 
         connection.commit()
@@ -126,6 +227,8 @@ def save_alert(
 
     finally:
         connection.close()
+
+
 def get_alerts(limit=100, severity=None, db_path=DATABASE_PATH):
     """Retrieve the latest alerts, optionally filtered by severity."""
 
@@ -170,6 +273,8 @@ def get_alerts(limit=100, severity=None, db_path=DATABASE_PATH):
 
     finally:
         connection.close()
+
+
 if __name__ == "__main__":
     initialize_database()
     print("SOC database initialized successfully.")

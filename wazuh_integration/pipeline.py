@@ -1,12 +1,20 @@
 import hashlib
 import json
+from datetime import datetime, timezone
 
-from storage.database import initialize_database, save_alert
+from storage.database import (
+    initialize_database,
+    save_alert,
+    save_authentication_event,
+    get_authentication_events_since
+)
 
 from wazuh_integration.normalizer import normalize_wazuh_finding
 from wazuh_integration.correlation import correlate_authentication_failures
-from wazuh_integration.brute_force import detect_brute_force
-
+from wazuh_integration.brute_force import (
+    detect_brute_force,
+    WINDOW_SECONDS
+)
 
 def _generate_detection_id(alert):
     """Generate a stable ID for a derived brute-force finding."""
@@ -109,8 +117,84 @@ def run_wazuh_pipeline(findings, db_path="data/soc_alerts.db"):
     if not correlated_events:
         return result
 
-    # Stage 3: Detect repeated authentication failures.
-    detections = detect_brute_force(correlated_events)
+    # Stage 3: Persist correlated authentication failures.
+    for event in correlated_events:
+        save_authentication_event(
+            event,
+            db_path=db_path
+        )
+
+    # Identify groups involved in the current batch.
+    current_groups = set()
+
+    for event in correlated_events:
+        if event["source_ip"]:
+            group_key = (
+                event["agent"],
+                "ip",
+                event["source_ip"]
+            )
+        else:
+            group_key = (
+                event["agent"],
+                "user",
+                event["username"]
+            )
+
+        current_groups.add(group_key)
+
+    # Find the earliest current event timestamp.
+    event_epochs = []
+
+    for event in correlated_events:
+        timestamp = event["event_time"]
+
+        if isinstance(timestamp, str):
+            timestamp = datetime.fromisoformat(
+                timestamp.replace("Z", "+00:00")
+            )
+
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+
+        event_epochs.append(timestamp.timestamp())
+
+    earliest_epoch = min(event_epochs)
+
+    # Retrieve historical events within the detection window.
+    historical_rows = get_authentication_events_since(
+        earliest_epoch - WINDOW_SECONDS,
+        db_path=db_path
+    )
+
+    # Restore fields required by the detection engine.
+    combined_events = []
+
+    for row in historical_rows:
+        if row["source_ip"]:
+            group_key = (
+                row["agent"],
+                "ip",
+                row["source_ip"]
+            )
+        else:
+            group_key = (
+                row["agent"],
+                "user",
+                row["username"]
+            )
+
+        if group_key not in current_groups:
+            continue
+
+        combined_events.append({
+            **row,
+            "event_action": "authentication-failure",
+            "event_outcome": "failure"
+        })
+
+    # Stage 4: Detect repeated failures across batches.
+    detections = detect_brute_force(combined_events)
 
     significant_detections = [
         detection

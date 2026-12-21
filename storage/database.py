@@ -2,6 +2,9 @@
 import sqlite3
 import hashlib
 import json
+import math
+
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -9,7 +12,7 @@ DATABASE_PATH = Path("data/soc_alerts.db")
 
 
 def initialize_database(db_path=DATABASE_PATH):
-    """Create or safely migrate the alerts database."""
+    """Create or safely migrate the SOC database."""
 
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,11 +55,13 @@ def initialize_database(db_path=DATABASE_PATH):
             }
 
             source_ip_not_null = (
-                "source_ip" in schema and schema["source_ip"][3] == 1
+                "source_ip" in schema
+                and schema["source_ip"][3] == 1
             )
 
             if source_ip_not_null or "source_ip" not in schema:
-                # Rebuild the old table to make source_ip nullable.
+
+                # Rebuild old V2 table while preserving existing records.
                 cursor.execute("""
                     CREATE TABLE alerts_new (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,8 +112,10 @@ def initialize_database(db_path=DATABASE_PATH):
                 """)
 
                 cursor.execute("DROP TABLE alerts")
+
                 cursor.execute("""
-                    ALTER TABLE alerts_new RENAME TO alerts
+                    ALTER TABLE alerts_new
+                    RENAME TO alerts
                 """)
 
             else:
@@ -124,7 +131,7 @@ def initialize_database(db_path=DATABASE_PATH):
                         ADD COLUMN source_event_id TEXT
                     """)
 
-        # Prevent duplicate fingerprints.
+        # Prevent duplicate alert fingerprints.
         cursor.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS
             idx_alert_fingerprint
@@ -132,12 +139,41 @@ def initialize_database(db_path=DATABASE_PATH):
             WHERE fingerprint IS NOT NULL
         """)
 
-        # Prevent duplicate Wazuh events.
+        # Prevent duplicate Wazuh findings in the alerts table.
         cursor.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS
             idx_alert_source_event_id
             ON alerts(source_event_id)
             WHERE source_event_id IS NOT NULL
+        """)
+
+        # Persistent authentication history for cross-batch detection.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS wazuh_auth_events (
+                source_event_id TEXT PRIMARY KEY,
+                agent TEXT NOT NULL,
+                username TEXT,
+                source_ip TEXT,
+                process TEXT,
+                process_pid INTEGER,
+                event_time TEXT NOT NULL,
+                event_epoch REAL NOT NULL,
+                description TEXT
+            )
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_wazuh_auth_events_epoch
+            ON wazuh_auth_events(event_epoch)
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_wazuh_auth_events_identity_time
+            ON wazuh_auth_events(
+                agent, username, source_ip, event_epoch
+            )
         """)
 
         connection.commit()
@@ -174,8 +210,6 @@ def save_alert(
         "details_json": details_json
     }
 
-    # Include the Wazuh event ID when available.
-    # Existing V2 fingerprint behaviour remains unchanged otherwise.
     if source_event_id is not None:
         fingerprint_data["source_event_id"] = source_event_id
 
@@ -270,6 +304,158 @@ def get_alerts(limit=100, severity=None, db_path=DATABASE_PATH):
             """, (limit,))
 
         return [dict(row) for row in cursor.fetchall()]
+
+    finally:
+        connection.close()
+
+
+def save_authentication_event(event, db_path=DATABASE_PATH):
+    """Save a distinct Wazuh authentication failure."""
+
+    if not isinstance(event, dict):
+        raise ValueError("Event must be a dictionary.")
+
+    event_id = event.get("source_event_id")
+    agent = event.get("agent")
+    raw_timestamp = event.get("event_time")
+
+    if not isinstance(event_id, str) or not event_id.strip():
+        raise ValueError("Missing event ID.")
+
+    if not isinstance(agent, str) or not agent.strip():
+        raise ValueError("Missing agent name.")
+
+    if (
+        event.get("event_action") != "authentication-failure"
+        or event.get("event_outcome") != "failure"
+    ):
+        raise ValueError("Event is not a failed authentication.")
+
+    try:
+        if isinstance(raw_timestamp, datetime):
+            timestamp = raw_timestamp
+
+        elif isinstance(raw_timestamp, str) and raw_timestamp.strip():
+            timestamp = datetime.fromisoformat(
+                raw_timestamp.strip().replace("Z", "+00:00")
+            )
+
+        else:
+            raise ValueError()
+
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+
+        event_epoch = timestamp.timestamp()
+
+        event_time = timestamp.astimezone(
+            timezone.utc
+        ).isoformat()
+
+    except (ValueError, TypeError, OverflowError, OSError):
+        raise ValueError("Invalid event timestamp.") from None
+
+    if not math.isfinite(event_epoch):
+        raise ValueError("Invalid event timestamp.")
+
+    process_pid = event.get("process_pid")
+
+    if process_pid is not None:
+        if isinstance(process_pid, bool):
+            raise ValueError("Invalid process PID.")
+
+        try:
+            process_pid = int(process_pid)
+        except (ValueError, TypeError):
+            raise ValueError("Invalid process PID.") from None
+
+        if process_pid < 0:
+            raise ValueError("Invalid process PID.")
+
+    for field in ("username", "source_ip", "process", "description"):
+        value = event.get(field)
+
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"Invalid {field} value.")
+
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    connection = sqlite3.connect(db_path)
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            INSERT OR IGNORE INTO wazuh_auth_events (
+                source_event_id,
+                agent,
+                username,
+                source_ip,
+                process,
+                process_pid,
+                event_time,
+                event_epoch,
+                description
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            event_id.strip(),
+            agent.strip(),
+            event.get("username"),
+            event.get("source_ip"),
+            event.get("process"),
+            process_pid,
+            event_time,
+            event_epoch,
+            event.get("description")
+        ))
+
+        connection.commit()
+
+        return cursor.rowcount == 1
+
+    finally:
+        connection.close()
+
+
+def get_authentication_events_since(
+    since_epoch,
+    db_path=DATABASE_PATH
+):
+    """Retrieve stored authentication failures since a UTC epoch."""
+
+    if (
+        isinstance(since_epoch, bool)
+        or not isinstance(since_epoch, (int, float))
+    ):
+        raise ValueError("since_epoch must be a numeric timestamp.")
+
+    if not math.isfinite(since_epoch):
+        raise ValueError("since_epoch must be finite.")
+
+    db_path = Path(db_path)
+
+    if not db_path.exists():
+        return []
+
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT *
+            FROM wazuh_auth_events
+            WHERE event_epoch >= ?
+            ORDER BY event_epoch ASC, source_event_id ASC
+        """, (since_epoch,))
+
+        return [
+            dict(row)
+            for row in cursor.fetchall()
+        ]
 
     finally:
         connection.close()

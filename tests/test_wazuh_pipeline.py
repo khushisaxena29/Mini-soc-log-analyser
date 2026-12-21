@@ -123,3 +123,39 @@ def test_pipeline_continues_after_invalid_finding(test_db):
     assert result["raw_rejected"] == 1
     assert len(result["errors"]) == 1
     assert len(get_alerts(db_path=test_db)) == 1
+def test_pipeline_detects_brute_force_across_batches(test_db):
+    first_batch = [
+        make_finding("cross-001", 0),
+        make_finding("cross-002", 10)
+    ]
+
+    second_batch = [
+        make_finding("cross-003", 20),
+        make_finding("cross-004", 30),
+        make_finding("cross-005", 40)
+    ]
+
+    first_result = run_wazuh_pipeline(
+        first_batch,
+        db_path=test_db
+    )
+
+    second_result = run_wazuh_pipeline(
+        second_batch,
+        db_path=test_db
+    )
+
+    assert first_result["brute_force_alerts_saved"] == 1
+    assert second_result["correlated_failures"] == 3
+    assert second_result["brute_force_detections"] == 1
+    assert second_result["brute_force_alerts_saved"] == 1
+
+    alerts = get_alerts(db_path=test_db)
+
+    derived = [
+        alert for alert in alerts
+        if alert["alert_type"] == "WAZUH_BRUTE_FORCE"
+    ]
+
+    assert len(derived) == 2
+    assert derived[0]["severity"] == "HIGH"

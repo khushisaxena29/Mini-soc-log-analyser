@@ -176,6 +176,34 @@ def initialize_database(db_path=DATABASE_PATH):
             )
         """)
 
+        # Persistent Linux endpoint telemetry.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS endpoint_events (
+                event_id TEXT PRIMARY KEY,
+                hostname TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                username TEXT,
+                process TEXT,
+                process_pid INTEGER,
+                event_time TEXT NOT NULL,
+                event_epoch REAL NOT NULL,
+                description TEXT NOT NULL,
+                details_json TEXT
+            )
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_endpoint_events_epoch
+            ON endpoint_events(event_epoch)
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_endpoint_events_type_time
+            ON endpoint_events(event_type, event_epoch)
+        """)
+
         connection.commit()
 
     except Exception:
@@ -456,6 +484,185 @@ def get_authentication_events_since(
             dict(row)
             for row in cursor.fetchall()
         ]
+
+    finally:
+        connection.close()
+
+
+
+def save_endpoint_event(event, db_path=DATABASE_PATH):
+    """Persist a normalized Linux endpoint event with deduplication."""
+
+    if not isinstance(event, dict):
+        raise ValueError("Event must be a dictionary.")
+
+    required_fields = (
+        "hostname",
+        "event_type",
+        "event_time",
+        "event_epoch",
+        "description"
+    )
+
+    for field in required_fields:
+        if field not in event:
+            raise ValueError(f"Missing required field: {field}")
+
+    hostname = event["hostname"]
+    event_type = event["event_type"]
+    event_time = event["event_time"]
+    event_epoch = event["event_epoch"]
+    description = event["description"]
+
+    if not all(isinstance(value, str) and value.strip()
+               for value in (hostname, event_type, event_time, description)):
+        raise ValueError("Invalid endpoint event string field.")
+
+    if (
+        isinstance(event_epoch, bool)
+        or not isinstance(event_epoch, (int, float))
+        or not math.isfinite(event_epoch)
+    ):
+        raise ValueError("Invalid event epoch.")
+
+    process_pid = event.get("process_pid")
+
+    if process_pid is not None:
+        if isinstance(process_pid, bool):
+            raise ValueError("Invalid process PID.")
+
+        if not isinstance(process_pid, int) or process_pid < 0:
+            raise ValueError("Invalid process PID.")
+
+    username = event.get("username")
+    process = event.get("process")
+
+    if username is not None and not isinstance(username, str):
+        raise ValueError("Invalid username.")
+
+    if process is not None and not isinstance(process, str):
+        raise ValueError("Invalid process.")
+
+    details_json = json.dumps(
+        event.get("details", {}),
+        sort_keys=True,
+        default=str
+    )
+
+    journal_cursor = event.get("journal_cursor")
+
+    if journal_cursor is not None:
+        if not isinstance(journal_cursor, str) or not journal_cursor.strip():
+            raise ValueError("Invalid journal cursor.")
+
+    identity = {
+        "hostname": hostname,
+        "event_type": event_type,
+        "event_time": event_time,
+        "process_pid": process_pid,
+        "description": description
+    }
+
+    if journal_cursor is not None:
+        identity["journal_cursor"] = journal_cursor
+
+    event_id = hashlib.sha256(
+        json.dumps(identity, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    connection = sqlite3.connect(db_path)
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            INSERT OR IGNORE INTO endpoint_events (
+                event_id,
+                hostname,
+                event_type,
+                username,
+                process,
+                process_pid,
+                event_time,
+                event_epoch,
+                description,
+                details_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            event_id,
+            hostname,
+            event_type,
+            username,
+            process,
+            process_pid,
+            event_time,
+            event_epoch,
+            description,
+            details_json
+        ))
+
+        connection.commit()
+
+        return cursor.rowcount == 1
+
+    finally:
+        connection.close()
+
+def get_endpoint_events(
+    limit=100,
+    event_type=None,
+    db_path=DATABASE_PATH,
+    since_epoch=None
+):
+    """Retrieve stored endpoint events, newest first."""
+
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("limit must be a positive integer.")
+
+    if event_type is not None:
+        if not isinstance(event_type, str) or not event_type.strip():
+            raise ValueError("event_type must be a non-empty string.")
+
+    if since_epoch is not None:
+        if (
+            isinstance(since_epoch, bool)
+            or not isinstance(since_epoch, (int, float))
+            or not math.isfinite(since_epoch)
+        ):
+            raise ValueError("since_epoch must be a finite numeric timestamp.")
+
+    db_path = Path(db_path)
+
+    if not db_path.exists():
+        return []
+
+    connection = sqlite3.connect(db_path)
+    connection.row_factory = sqlite3.Row
+
+    try:
+        cursor = connection.cursor()
+
+        query = "SELECT * FROM endpoint_events WHERE 1=1"
+        params = []
+
+        if event_type is not None:
+            query += " AND event_type = ?"
+            params.append(event_type)
+
+        if since_epoch is not None:
+            query += " AND event_epoch >= ?"
+            params.append(since_epoch)
+
+        query += " ORDER BY event_epoch DESC, event_id ASC LIMIT ?"
+        params.append(limit)
+
+        cursor.execute(query, params)
+
+        return [dict(row) for row in cursor.fetchall()]
 
     finally:
         connection.close()

@@ -126,6 +126,37 @@ Sudo authentication failures are evaluated within a 60-second window:
 - Authentication and role-based access control are not implemented.
 - No dedicated frontend automated test suite.
 
+## Dashboard Screenshots
+
+### Overview
+![Overview Dashboard](screenshots/overview-1.png)
+![Overview Dashboard - Scrolled](screenshots/overview-2.png)
+
+### Alerts
+![Alerts Dashboard](screenshots/alerts-1.png)
+![Alerts Dashboard - Scrolled](screenshots/alerts-2.png)
+
+### Endpoint Monitoring
+![Endpoint Monitoring](screenshots/endpoint-monitoring-1.png)
+![Endpoint Monitoring](screenshots/endpoint-monitoring-2.png)
+![Endpoint Monitoring](screenshots/endpoint-monitoring-3.png)
+![Endpoint Monitoring](screenshots/endpoint-monitoring-4.png)
+
+### Events
+![Events Dashboard](screenshots/events-1.png)
+![Events Dashboard](screenshots/events-2.png)
+![Events Dashboard](screenshots/events-3.png)
+
+### Analytics
+![Analytics Dashboard](screenshots/analytics-1.png)
+![Analytics Dashboard](screenshots/analytics-2.png)
+
+### System Health
+![System Health Dashboard](screenshots/system-health-1.png)
+
+### Settings
+![Dashboard Settings](screenshots/settings-1.png)
+
 ---
 
 **Author:** Khushi Saxena
